@@ -12,7 +12,7 @@ import re
 import subprocess
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Set
 
 from PIL import Image
 
@@ -136,17 +136,17 @@ def _question_page_indices(
     total_pages: int,
     answer_key_page: str,
     skip_first_pages: int = 1,
+    answer_pages: Optional[Set[int]] = None,
 ) -> List[int]:
 
-    if total_pages <= 1:
+    if answer_pages:
+        indices = [idx for idx in range(total_pages) if idx not in answer_pages]
+    elif total_pages <= 1:
         return list(range(total_pages))
-
-    if answer_key_page == "last":
+    elif answer_key_page == "last":
         indices = list(range(total_pages - 1))
-
     elif answer_key_page == "first":
         indices = list(range(1, total_pages))
-
     else:
         indices = list(range(total_pages))
 
@@ -195,17 +195,34 @@ def _extract_answer_key_from_text(raw_text: str) -> dict:
     if not raw_text:
         return answers
 
-    cleaned = re.sub(r"[\r\n]+", " ", str(raw_text))
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    # 1. Structured solutions format: e.g. "1. 2025, Q76\nAnswer: D"
+    items = re.split(r'\n(?=\s*\d{1,4}\.\s+)', str(raw_text))
+    for item in items:
+        m_q = re.match(r'^\s*(\d{1,4})\.', item)
+        if not m_q:
+            continue
+        q_num = int(m_q.group(1))
+        m_ans = re.search(r'Answer:\s*([A-Da-d])\b', item, re.IGNORECASE)
+        if m_ans:
+            answers[q_num] = m_ans.group(1).upper()
+        else:
+            m_ans_line = re.search(r'Answer:.*?\(([A-Da-d])\)', item, re.DOTALL | re.IGNORECASE)
+            if m_ans_line:
+                answers[q_num] = m_ans_line.group(1).upper()
 
-    for question_number, answer_letter in re.findall(
-        r"(\d{1,3})\s*[\)\.\:\-]?\s*([A-D])\b",
-        cleaned,
-        flags=re.IGNORECASE,
-    ):
-        normalized = _normalize_answer_letter(answer_letter)
-        if normalized:
-            answers[int(question_number)] = normalized
+    # 2. Table format or standard list: e.g. "1 B 2 C 3 A..." or "1. A 2. B"
+    if len(answers) < 5:
+        cleaned = re.sub(r"[\r\n]+", " ", str(raw_text))
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+        for question_number, answer_letter in re.findall(
+            r"(\d{1,3})\s*[\)\.\:\-]?\s*([A-D])\b",
+            cleaned,
+            flags=re.IGNORECASE,
+        ):
+            normalized = _normalize_answer_letter(answer_letter)
+            if normalized:
+                answers[int(question_number)] = normalized
 
     return answers
 
@@ -1119,22 +1136,33 @@ def parse_pdf_to_image_questions(
     if total == 0:
         return []
 
-    answer_key_index = None
-    if total > 1:
-        if answer_key_page == "last":
-            answer_key_index = total - 1
-        elif answer_key_page == "first":
-            answer_key_index = 0
+    # ── Detect Answer Key Pages (Single-page & Multi-page solutions) ──
+    candidate_answer_pages = set()
+    if total > 1 and answer_key_page != "none":
+        if answer_key_page == "first":
+            candidate_answer_pages.add(0)
+        elif answer_key_page == "last":
+            candidate_answer_pages.add(total - 1)
+
+        doc_scan = fitz.open(pdf_path)
+        for p in range(total - 1, -1, -1):
+            txt = doc_scan[p].get_text() or ""
+            has_title = bool(re.search(r'answers?\s+(?:and\s+working|key)|answer\s+key', txt, re.IGNORECASE))
+            ans_count = len(re.findall(r'\b(?:Answer|Ans|Option)\s*:\s*[A-D]\b', txt, re.IGNORECASE))
+            table_count = len(re.findall(r'\b\d{1,3}\s+[A-D]\b', txt))
+            if has_title or ans_count >= 2 or table_count >= 10:
+                candidate_answer_pages.add(p)
+            else:
+                if candidate_answer_pages and p < min(candidate_answer_pages):
+                    break
+        doc_scan.close()
 
     question_page_indices = _question_page_indices(
         total,
         answer_key_page,
         skip_first_pages=skip_first_pages,
+        answer_pages=candidate_answer_pages,
     )
-
-    answer_key_image = None
-    if answer_key_index is not None and answer_key_index < total:
-        answer_key_image = _render_page_as_image(pdf_path, answer_key_index, dpi=DPI)
 
     text_boxes_by_page = (
         _detect_text_question_boxes(
@@ -1146,24 +1174,21 @@ def parse_pdf_to_image_questions(
     )
 
     answer_key_map = {}
-    if answer_key_image is not None:
-        answer_key_map = _extract_answer_key_from_pdf(
-            pdf_path,
-            answer_key_index,
-        ) or {}
-
-        if not answer_key_map:
-            answer_key_map = _extract_answer_key_from_image(
-                answer_key_image,
-            ) or {}
-
-        if not answer_key_map and not skip_ai and client is not None:
-            answer_key_map = _extract_answer_key_from_ai(
-                client,
-                answer_key_image,
-            )
-        # Free memory immediately
-        answer_key_image = None
+    if candidate_answer_pages:
+        doc_scan = fitz.open(pdf_path)
+        for p_idx in sorted(candidate_answer_pages):
+            p_text = doc_scan[p_idx].get_text() or ""
+            p_map = _extract_answer_key_from_text(p_text)
+            if not p_map:
+                try:
+                    p_img = _render_page_as_image(pdf_path, p_idx, dpi=DPI)
+                    p_map = _extract_answer_key_from_image(p_img) or {}
+                    if not p_map and not skip_ai and client is not None:
+                        p_map = _extract_answer_key_from_ai(client, p_img) or {}
+                except Exception:
+                    pass
+            answer_key_map.update(p_map)
+        doc_scan.close()
 
     results = []
 
