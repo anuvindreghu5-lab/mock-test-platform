@@ -3,6 +3,21 @@ backend/apps/questions/models.py
 """
 
 from django.db import models
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
+
+
+class StoredMediaFile(models.Model):
+    """Stores uploaded question/option image blobs in the database so they persist on Render."""
+
+    name = models.CharField(max_length=500, unique=True, db_index=True)
+    data = models.BinaryField()
+    content_type = models.CharField(max_length=100, default="image/jpeg")
+    size = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.name} ({self.size} bytes)"
 
 
 class Question(models.Model):
@@ -164,3 +179,30 @@ class Question(models.Model):
             f"Q{self.question_number} "
             f"[{self.subject}]"
         )
+
+
+@receiver(post_delete, sender=Question)
+def cleanup_question_media(sender, instance, **kwargs):
+    """Remove StoredMediaFile blobs when a Question is deleted and no other Question uses them."""
+    names = []
+    for field_name in (
+        "question_image",
+        "option_a_image",
+        "option_b_image",
+        "option_c_image",
+        "option_d_image",
+    ):
+        field = getattr(instance, field_name, None)
+        name = getattr(field, "name", "") if field else ""
+        if name:
+            names.append((field_name, name))
+
+    if not names:
+        return
+
+    try:
+        for field_name, name in names:
+            if not Question.objects.filter(**{field_name: name}).exists():
+                StoredMediaFile.objects.filter(name=name).delete()
+    except Exception:
+        pass

@@ -129,12 +129,18 @@ def _process_pdf_in_background(
         except Exception:
             pass
     finally:
+        import shutil
         from django.core.files.storage import default_storage
         if default_storage.exists(pdf_path):
             try:
                 default_storage.delete(pdf_path)
             except Exception as e:
                 print(f"[BG THREAD] Error deleting temp PDF: {e}")
+        if output_dir and os.path.isdir(output_dir):
+            try:
+                shutil.rmtree(output_dir, ignore_errors=True)
+            except Exception as e:
+                print(f"[BG THREAD] Error deleting temp output_dir: {e}")
 
 
 def _normalize_correct_answer(raw_answer):

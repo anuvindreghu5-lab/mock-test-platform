@@ -1265,7 +1265,8 @@ def parse_pdf_to_image_questions(
             crop.save(
                 abs_path,
                 "JPEG",
-                quality=95
+                quality=82,
+                optimize=True
             )
 
             # Crop option images if present
@@ -1289,7 +1290,8 @@ def parse_pdf_to_image_questions(
                         opt_crop.save(
                             opt_abs_path,
                             "JPEG",
-                            quality=95
+                            quality=82,
+                            optimize=True
                         )
                         option_images[f"option_{opt}_image_filename"] = opt_rel_name
                         option_images[f"option_{opt}_image_abs_path"] = opt_abs_path
